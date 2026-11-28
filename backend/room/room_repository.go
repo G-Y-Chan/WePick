@@ -77,7 +77,12 @@ var startRoomScript = redis.NewScript(`
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	return 0
 end
-redis.call("HSET", KEYS[1], "started", "true")
+if redis.call("HGET", KEYS[1], "started") == "true" then
+	return -1
+end
+-- Commit the deck and state together before notifying connected clients.
+-- HSET preserves the room's existing expiration.
+redis.call("HSET", KEYS[1], "cards", ARGV[3], "pageToken", ARGV[4], "started", "true")
 redis.call("PUBLISH", ARGV[1], ARGV[2])
 return 1
 `)
@@ -198,7 +203,12 @@ func (rr *RoomRepository) CheckIfRoomStarted(ctx context.Context, code string) (
 	return started, nil
 }
 
-func (rr *RoomRepository) StartRoom(ctx context.Context, code string) error {
+func (rr *RoomRepository) StartRoom(ctx context.Context, code string, cards []util.Card, nextPageToken string) error {
+	cardData, err := json.Marshal(cards)
+	if err != nil {
+		return err
+	}
+
 	event := RoomEvent{
 		Type: "room_started",
 		Room: code,
@@ -215,6 +225,8 @@ func (rr *RoomRepository) StartRoom(ctx context.Context, code string) error {
 		[]string{roomKey(code)},
 		roomEventsChannel,
 		payload,
+		cardData,
+		nextPageToken,
 	).Int()
 
 	if err != nil {
@@ -222,6 +234,9 @@ func (rr *RoomRepository) StartRoom(ctx context.Context, code string) error {
 	}
 	if res == 0 {
 		return fmt.Errorf("room not found")
+	}
+	if res == -1 {
+		return fmt.Errorf("room already started")
 	}
 
 	return nil

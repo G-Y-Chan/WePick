@@ -160,6 +160,14 @@ func (rm *RoomManager) AddRoom(ctx context.Context) (string, error) {
 }
 
 func (rm *RoomManager) StartRoom(ctx context.Context, code string, filters util.Filters) (bool, error) {
+	started, err := rm.roomRepository.CheckIfRoomStarted(ctx, code)
+	if err != nil {
+		return false, err
+	}
+	if started {
+		return false, fmt.Errorf("room already started")
+	}
+
 	cards, nextPageToken, err := rm.placesClient.FetchCards(filters, "")
 	if err != nil {
 		return false, fmt.Errorf("failed to fetch places: %w", err)
@@ -169,15 +177,9 @@ func (rm *RoomManager) StartRoom(ctx context.Context, code string, filters util.
 		return false, fmt.Errorf("no places found within the specified area")
 	}
 
-	if err := rm.roomRepository.SetRoomCards(ctx, code, cards); err != nil {
-		return false, fmt.Errorf("failed to save room cards: %w", err)
-	}
-
-	if err := rm.roomRepository.SetPageToken(ctx, code, nextPageToken); err != nil {
-		return false, fmt.Errorf("failed to save page token: %w", err)
-	}
-
-	err = rm.roomRepository.StartRoom(ctx, code)
+	// The repository rechecks existence and started state atomically: either
+	// may change while the external Places request is in flight.
+	err = rm.roomRepository.StartRoom(ctx, code, cards, nextPageToken)
 	if err != nil {
 		return false, err
 	}
