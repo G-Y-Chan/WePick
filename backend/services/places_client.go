@@ -4,9 +4,13 @@ import (
 	"backend/util"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -26,6 +30,10 @@ func NewPlacesClient(apiKey string) *PlacesClient {
 
 // FetchCards executes the text search within a bounding box viewport and maps the results directly to cards
 func (pc *PlacesClient) FetchCards(filters util.Filters, pageToken string) ([]util.Card, string, error) {
+	if strings.TrimSpace(pc.APIKey) == "" {
+		return nil, "", errors.New("GOOGLE_PLACES_API_KEY is not configured")
+	}
+
 	// Build the HTTP request with the rectangular viewport constraint
 	req, err := pc.buildTextSearchRequest(filters, pageToken)
 	if err != nil {
@@ -35,12 +43,12 @@ func (pc *PlacesClient) FetchCards(filters util.Filters, pageToken string) ([]ut
 	// Send the request to Google
 	resp, err := pc.HTTPClient.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("places api network error: %w", err)
+		return nil, "", pc.networkError(err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("google api returned status code: %d", resp.StatusCode)
+		return nil, "", pc.responseError(resp)
 	}
 
 	// Decode the raw response payload
@@ -97,6 +105,10 @@ func (pc *PlacesClient) buildTextSearchRequest(filters util.Filters, pageToken s
 }
 
 func (pc *PlacesClient) GetPhotoURL(photoName string) (string, error) {
+	if strings.TrimSpace(pc.APIKey) == "" {
+		return "", errors.New("GOOGLE_PLACES_API_KEY is not configured")
+	}
+
 	googleURL := fmt.Sprintf(
 		photoEndpoint,
 		photoName,
@@ -105,17 +117,17 @@ func (pc *PlacesClient) GetPhotoURL(photoName string) (string, error) {
 
 	req, err := http.NewRequest(http.MethodGet, googleURL, nil)
 	if err != nil {
-		return "", fmt.Errorf("failed to build request: %w", err)
+		return "", errors.New("failed to build Google Places photo request")
 	}
 
 	resp, err := pc.HTTPClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("places api network error: %w", err)
+		return "", pc.networkError(err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("google api returned status code: %d", resp.StatusCode)
+		return "", pc.responseError(resp)
 	}
 
 	// Decode the JSON containing the safe CDN URL
@@ -125,6 +137,51 @@ func (pc *PlacesClient) GetPhotoURL(photoName string) (string, error) {
 	}
 
 	return mediaResp.PhotoUri, nil
+}
+
+// Keep Google's actionable explanation without returning an unbounded response
+// body (or an API key echoed by an upstream error) to the caller.
+func (pc *PlacesClient) responseError(resp *http.Response) error {
+	message := fmt.Sprintf("google places api returned status code: %d", resp.StatusCode)
+	var payload struct {
+		Error struct {
+			Status  string `json:"status"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload); err != nil {
+		return errors.New(message)
+	}
+	if status := pc.safeErrorText(payload.Error.Status, 64); status != "" {
+		message += " (" + status + ")"
+	}
+	if detail := pc.safeErrorText(payload.Error.Message, 1024); detail != "" {
+		message += ": " + detail
+	}
+	return errors.New(message)
+}
+
+func (pc *PlacesClient) networkError(err error) error {
+	// http.Client wraps failures in url.Error, whose Error() includes the full
+	// request URL. Photo request URLs contain the API key, so omit that wrapper.
+	var urlErr *url.Error
+	for errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+	return fmt.Errorf("places api network error: %s", pc.safeErrorText(err.Error(), 1024))
+}
+
+func (pc *PlacesClient) safeErrorText(text string, limit int) string {
+	if pc.APIKey != "" {
+		text = strings.ReplaceAll(text, pc.APIKey, "[redacted]")
+		text = strings.ReplaceAll(text, url.QueryEscape(pc.APIKey), "[redacted]")
+	}
+	text = strings.TrimSpace(text)
+	runes := []rune(text)
+	if len(runes) > limit {
+		return string(runes[:limit]) + "..."
+	}
+	return text
 }
 
 // ==========================================
